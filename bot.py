@@ -191,6 +191,20 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
 
 
 @bot.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
+    if payload.guild_id != cfg.source_guild_id:
+        return
+    await db.archive_delete([payload.message_id], discord.utils.utcnow().isoformat())
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent) -> None:
+    if payload.guild_id != cfg.source_guild_id:
+        return
+    await db.archive_delete(list(payload.message_ids), discord.utils.utcnow().isoformat())
+
+
+@bot.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
     if not live_relay_enabled or payload.guild_id != cfg.source_guild_id:
         return

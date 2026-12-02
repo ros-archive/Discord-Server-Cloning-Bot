@@ -8,6 +8,7 @@ disk I/O.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -73,6 +74,41 @@ class Database:
                 attempts INTEGER NOT NULL DEFAULT 1,
                 last_error TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                message_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                guild_id INTEGER,
+                author_id INTEGER NOT NULL,
+                author_name TEXT NOT NULL,
+                author_is_bot INTEGER NOT NULL DEFAULT 0,
+                webhook_id INTEGER,
+                message_type INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                edited_at TEXT,
+                deleted_at TEXT,
+                reply_to_id INTEGER,
+                attachments TEXT NOT NULL DEFAULT '[]',
+                embeds TEXT NOT NULL DEFAULT '[]',
+                stickers TEXT NOT NULL DEFAULT '[]',
+                reactions TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_channel
+                ON messages (channel_id, message_id);
+
+            -- One row per version of a message's content, oldest first
+            -- (version 0 is the first content we saw). Latest = messages.content.
+            CREATE TABLE IF NOT EXISTS message_edits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                embeds TEXT NOT NULL DEFAULT '[]',
+                edited_at TEXT NOT NULL,
+                recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_edits_message
+                ON message_edits (message_id, id);
 
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -201,6 +237,93 @@ class Database:
 
     async def already_relayed(self, source_message_id: int) -> bool:
         return (await self.get_mapping(source_message_id)) is not None
+
+    # --- message archive ---------------------------------------------
+
+    async def archive_message(self, row: dict) -> None:
+        await asyncio.to_thread(self._archive_message, row)
+
+    def _record_version(self, message_id: int, content: str, embeds_json: str, at: str) -> None:
+        """Append a history row unless the latest stored version already has
+        this exact content (so unfurl-only edit events and re-scans of an
+        unchanged message don't add noise)."""
+        last = self._conn.execute(
+            "SELECT content FROM message_edits WHERE message_id = ? ORDER BY id DESC LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        if last is None or last[0] != content:
+            self._conn.execute(
+                "INSERT INTO message_edits (message_id, content, embeds, edited_at) VALUES (?, ?, ?, ?)",
+                (message_id, content, embeds_json, at),
+            )
+
+    def _archive_message(self, row: dict) -> None:
+        # Upsert but keep deleted_at, so re-scanning history doesn't resurrect
+        # a message we saw get deleted.
+        self._conn.execute(
+            """
+            INSERT INTO messages
+                (message_id, channel_id, guild_id, author_id, author_name,
+                 author_is_bot, webhook_id, message_type, content, created_at,
+                 edited_at, reply_to_id, attachments, embeds, stickers, reactions)
+            VALUES
+                (:message_id, :channel_id, :guild_id, :author_id, :author_name,
+                 :author_is_bot, :webhook_id, :message_type, :content, :created_at,
+                 :edited_at, :reply_to_id, :attachments, :embeds, :stickers, :reactions)
+            ON CONFLICT(message_id) DO UPDATE SET
+                author_name = excluded.author_name,
+                content = excluded.content,
+                edited_at = excluded.edited_at,
+                attachments = excluded.attachments,
+                embeds = excluded.embeds,
+                stickers = excluded.stickers,
+                reactions = excluded.reactions
+            """,
+            {
+                **row,
+                "attachments": json.dumps(row["attachments"]),
+                "embeds": json.dumps(row["embeds"]),
+                "stickers": json.dumps(row["stickers"]),
+                "reactions": json.dumps(row["reactions"]),
+            },
+        )
+        # Baseline version (or, on a re-scan, an edit made while we were offline).
+        self._record_version(
+            row["message_id"], row["content"], json.dumps(row["embeds"]),
+            row["edited_at"] or row["created_at"],
+        )
+        self._conn.commit()
+
+    async def archive_edit(self, message_id: int, content, embeds, edited_at: str) -> None:
+        await asyncio.to_thread(self._archive_edit, message_id, content, embeds, edited_at)
+
+    def _archive_edit(self, message_id: int, content, embeds, edited_at: str) -> None:
+        # Only touches rows we already archived; fields absent from the edit
+        # payload (None) are left as-is.
+        embeds_json = json.dumps(embeds) if embeds is not None else None
+        cur = self._conn.execute(
+            """
+            UPDATE messages SET
+                content = COALESCE(?, content),
+                embeds = COALESCE(?, embeds),
+                edited_at = ?
+            WHERE message_id = ?
+            """,
+            (content, embeds_json, edited_at, message_id),
+        )
+        if cur.rowcount and content is not None:
+            self._record_version(message_id, content, embeds_json or "[]", edited_at)
+        self._conn.commit()
+
+    async def archive_delete(self, message_ids: list[int], deleted_at: str) -> None:
+        await asyncio.to_thread(self._archive_delete, message_ids, deleted_at)
+
+    def _archive_delete(self, message_ids: list[int], deleted_at: str) -> None:
+        self._conn.executemany(
+            "UPDATE messages SET deleted_at = ? WHERE message_id = ? AND deleted_at IS NULL",
+            [(deleted_at, mid) for mid in message_ids],
+        )
+        self._conn.commit()
 
     # --- emoji map ---------------------------------------------------
 

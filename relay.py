@@ -7,6 +7,7 @@ import io
 import logging
 import re
 from collections import defaultdict
+from pathlib import Path
 from enum import Enum
 from typing import Optional
 
@@ -173,9 +174,80 @@ def _rich_embeds(embeds: list[discord.Embed]) -> list[discord.Embed]:
     return [e for e in embeds if e.type == "rich"][:10]
 
 
+ATTACHMENT_DIR = Path(__file__).parent / "attachments"
+
+
+def _is_gif(att: discord.Attachment) -> bool:
+    return (att.content_type or "").split(";")[0].strip().lower() == "image/gif" or att.filename.lower().endswith(".gif")
+
+
+def _attachment_path(message: discord.Message, att: discord.Attachment) -> Path:
+    safe = re.sub(r"[^\w.\-]", "_", att.filename)[:100] or "file"
+    return ATTACHMENT_DIR / str(message.channel.id) / f"{message.id}_{att.id}_{safe}"
+
+
+async def _save_attachments(message: discord.Message) -> dict[int, str]:
+    """Download non-GIF attachments to disk; return {attachment_id: relative path}.
+    Already-downloaded files are reused, so re-scans don't refetch."""
+    saved: dict[int, str] = {}
+    for att in message.attachments:
+        if _is_gif(att):
+            continue
+        path = _attachment_path(message, att)
+        if not path.exists():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".part")
+                await att.save(tmp)
+                tmp.replace(path)  # no half-written file ever looks complete
+            except (discord.HTTPException, OSError) as exc:
+                logger.warning("Could not save attachment %s of message %s: %s", att.id, message.id, exc)
+                continue
+        saved[att.id] = str(path.relative_to(ATTACHMENT_DIR.parent))
+    return saved
+
+
+def _message_row(message: discord.Message, saved: dict[int, str]) -> dict:
+    return {
+        "message_id": message.id,
+        "channel_id": message.channel.id,
+        "guild_id": message.guild.id if message.guild else None,
+        "author_id": message.author.id,
+        "author_name": message.author.display_name,
+        "author_is_bot": int(message.author.bot),
+        "webhook_id": message.webhook_id,
+        "message_type": message.type.value,
+        "content": message.content or "",
+        "created_at": message.created_at.isoformat(),
+        "edited_at": message.edited_at.isoformat() if message.edited_at else None,
+        "reply_to_id": message.reference.message_id if message.reference else None,
+        # local_path is set for downloaded files; GIFs are intentionally not
+        # downloaded (local_path None) and keep only their expiring CDN URL.
+        "attachments": [
+            {"id": a.id, "filename": a.filename, "size": a.size,
+             "content_type": a.content_type, "url": a.url, "local_path": saved.get(a.id)}
+            for a in message.attachments
+        ],
+        "embeds": [e.to_dict() for e in message.embeds],
+        "stickers": [{"id": st.id, "name": st.name} for st in message.stickers],
+        "reactions": [{"emoji": str(r.emoji), "count": r.count} for r in message.reactions],
+    }
+
+
+async def archive_message(db: Database, message: discord.Message) -> None:
+    """Store a message (and download its non-GIF attachments). Never raises."""
+    try:
+        await db.archive_message(_message_row(message, await _save_attachments(message)))
+    except Exception:
+        logger.exception("Failed to archive message %s", message.id)
+
+
 async def relay_new_message(
     bot: discord.Client, db: Database, message: discord.Message, dest_channel: discord.TextChannel
 ) -> RelayOutcome:
+    # Archive everything we see, before the relay filters below.
+    await archive_message(db, message)
+
     if message.type not in RELAYABLE_TYPES:
         return RelayOutcome.SKIPPED
     if message.webhook_id is not None:
@@ -256,6 +328,17 @@ async def relay_edit_from_payload(
 ) -> None:
     """Handle discord.py's raw edit event (fires even for uncached / pre-restart
     messages), since that's the population the persistent message_map serves."""
+    try:
+        edited = payload.data.get("edited_timestamp") or discord.utils.utcnow().isoformat()
+        await db.archive_edit(
+            payload.message_id,
+            payload.data.get("content"),
+            payload.data.get("embeds"),
+            edited,
+        )
+    except Exception:
+        logger.exception("Failed to archive edit for %s", payload.message_id)
+
     mapping = await db.get_mapping(payload.message_id)
     if mapping is None:
         return  # never relayed (e.g. predates the bot, or wasn't in a mapped channel)

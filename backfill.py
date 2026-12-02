@@ -21,7 +21,7 @@ import aiohttp
 import discord
 
 from db import Database
-from relay import RelayOutcome, relay_new_message
+from relay import RelayOutcome, archive_message, relay_new_message
 
 logger = logging.getLogger("disclone")
 
@@ -208,6 +208,9 @@ async def run_backfill(
                     if remaining_limit is not None:
                         remaining_limit -= 1
                     if await db.already_relayed(message.id):
+                        # Not re-sent, but still archived so `!backfill full`
+                        # fills in the archive for previously relayed history.
+                        await archive_message(db, message)
                         total_skipped += 1
                     else:
                         # shield: if the run is cancelled (!stoplivesync) mid-send, the
